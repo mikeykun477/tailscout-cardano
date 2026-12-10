@@ -21,5 +21,7 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
-- [`giftcard.md`](giftcard.md): the gift-card example protocol shipped with the
-  generated project. Replace it with your own protocol's spec.
+- [`tailvest.md`](tailvest.md): TailVest — score-gated linear vesting. TailScout
+  scores tokens from Koios data, the agent anchors scores as on-chain
+  attestations, and vesting tranches unlock only while a fresh attestation
+  clears the gate's threshold.
