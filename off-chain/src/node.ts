@@ -173,7 +173,13 @@ export function createProvider(env: TailVestEnv): ChainProvider {
       : new YaciProvider(config.url);
   }
   if (config.kind === "blockfrost") return new BlockfrostProvider(config.projectId);
-  return new KoiosProvider(config.url);
+  // Construct KoiosProvider by network name, not by base URL: MeshJS's
+  // URL-string constructor attaches a bogus Authorization header
+  // ("Bearer undefined") that the public Koios tier rejects with 403,
+  // which the provider then swallows as empty results. A custom
+  // KOIOS_URL still applies to the scout client; the transaction
+  // provider always uses the canonical public endpoint for the network.
+  return new KoiosProvider(env.network === "mainnet" ? "api" : env.network);
 }
 
 /** A Koios client for the scout, pointed at the environment's Koios base. */

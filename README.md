@@ -100,8 +100,12 @@ commands then target it automatically.
 
 ## Deployment
 
-Preprod deployment evidence (script addresses, policy IDs, transaction
-links) is recorded in [`DEPLOYMENT.md`](DEPLOYMENT.md) once deployed.
+Deployed and exercised on preprod (10 Dec 2026): vesting script
+`addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq`,
+attestation policy `623b8055219eeec35652ae75fb514e7b132b5f5f9e57aac9f8ccdfa6`.
+The demo scored its token 15/100, a threshold-60 gate blocked the claim,
+and a threshold-10 gate let partial and full claims through. Full script
+addresses, policy IDs and transaction links: [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
 ## Trust model
 
