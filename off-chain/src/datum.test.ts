@@ -31,13 +31,15 @@ describe("sha256", () => {
 });
 
 describe("attestation name", () => {
-  it("is the first 28 bytes of SHA-256(policy ++ name)", () => {
+  it("is the first 29 bytes of SHA-256(policy ++ name)", () => {
+    // 29, not 28: the on-chain attestation_name uses Aiken's
+    // bytearray.slice(sha, 0, 28), whose end index is inclusive.
     const expected = createHash("sha256")
       .update(Buffer.from(TOKEN_POLICY + TOKEN_NAME, "hex"))
       .digest("hex")
-      .slice(0, 56);
+      .slice(0, 58);
     expect(attestationNameHex(TOKEN_POLICY, TOKEN_NAME)).toBe(expected);
-    expect(attestationNameHex(TOKEN_POLICY, TOKEN_NAME)).toMatch(/^[0-9a-f]{56}$/);
+    expect(attestationNameHex(TOKEN_POLICY, TOKEN_NAME)).toMatch(/^[0-9a-f]{58}$/);
   });
 
   it("binds the name to the token identity", () => {

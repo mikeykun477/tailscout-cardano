@@ -124,7 +124,11 @@ export class Attester {
           label: "attestation",
         }),
         guard.pubKey({ keyHash: agentKeyHash }),
-        validity({ from: params.issuedAt, until: params.issuedAt + 3_600_000 }),
+        // Short validity window: it only has to cover inclusion. A long
+        // window exceeds a devnet node's forecast horizon (300 slots on
+        // Yaci) and the node refuses the tx with TimeTranslationPastHorizon;
+        // the attestation's own lifetime is the datum's expiresAt, not this.
+        validity({ from: params.issuedAt, until: params.issuedAt + 180_000 }),
       ],
       {
         payer: this.wallet,

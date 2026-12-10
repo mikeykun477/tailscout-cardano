@@ -259,6 +259,26 @@ export async function chainTime(
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Race a provider call against a timeout. Provider fetches have no timeout of
+ * their own, and a devnet admin/indexer endpoint can accept a connection and
+ * then stall under load — without this, one hung request blocks a polling
+ * loop forever instead of being retried.
+ */
+async function withTimeout<T>(call: Promise<T>, ms = 20_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      call,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("provider call timed out")), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Wait until a submitted tx is on chain (its outputs are queryable). Indexers
  * return 404 for a not-yet-included tx, so errors are retried. With `address`,
  * also wait until that address lists the tx's outputs: a public indexer can
@@ -269,19 +289,21 @@ export async function waitForTx(
   provider: ChainProvider,
   txHash: string,
   address?: string,
-  timeoutMs = 180_000,
+  timeoutMs = 600_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       if (
-        (await provider.fetchUTxOs(txHash)).length > 0 &&
+        (await withTimeout(provider.fetchUTxOs(txHash))).length > 0 &&
         (address === undefined ||
-          (await provider.fetchAddressUTxOs(address)).some((u) => u.input.txHash === txHash))
+          (await withTimeout(provider.fetchAddressUTxOs(address))).some(
+            (u) => u.input.txHash === txHash,
+          ))
       )
         return;
     } catch {
-      // not indexed yet
+      // not indexed yet, or the provider call stalled — retry
     }
     await wait(2000);
   }
@@ -301,7 +323,14 @@ export async function waitUntil(
   const ms = time - Date.now();
   if (ms > 0) await wait(ms);
   const deadline = Date.now() + timeoutMs;
-  while ((await chainTime(env, provider)) < time) {
+  for (;;) {
+    let reached = false;
+    try {
+      reached = (await withTimeout(chainTime(env, provider))) >= time;
+    } catch {
+      // provider call stalled — retry until the deadline
+    }
+    if (reached) return;
     if (Date.now() > deadline) throw new Error("the chain did not advance in time");
     await wait(2000);
   }

@@ -41,16 +41,22 @@ export type AttestationDatum = {
 };
 
 /**
- * The attestation token name for a scored token: the first 28 bytes of
- * SHA-256(policy_id ++ asset_name), hex. Mirrors `attestation_name` in
- * `tailvest_types.ak` — binding the name to the token identity means an
- * attestation for one token can never be presented as one for another.
+ * The attestation token name for a scored token: SHA-256(policy_id ++
+ * asset_name) truncated by the on-chain `attestation_name` in
+ * `tailvest_types.ak`, hex. That function is
+ * `bytearray.slice(sha2_256(...), 0, 28)`, and Aiken's `slice` end index is
+ * INCLUSIVE (`slice_bytearray(start, end - start + 1, ...)`), so the name
+ * is the first **29** bytes of the digest, not 28 as the on-chain comment
+ * states. The off-chain side must mirror the compiled script exactly —
+ * a 28-byte name is rejected by the minting policy. Binding the name to
+ * the token identity means an attestation for one token can never be
+ * presented as one for another.
  */
 export function attestationNameHex(tokenPolicy: string, tokenName: string): string {
   const digest = sha256Bytes(
     new Uint8Array([...hexToBytes(tokenPolicy), ...hexToBytes(tokenName)]),
   );
-  return bytesToHex(digest.slice(0, 28));
+  return bytesToHex(digest.slice(0, 29));
 }
 
 /** The attestation asset unit (policy id + token name) for a scored token. */

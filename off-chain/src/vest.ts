@@ -160,7 +160,9 @@ export class Vesting {
       recoveryTime: terms.recoveryTime,
     };
     const built = await this.builder.build(
-      lockParts({ datum, networkId: this.networkId }),
+      // 3 ADA floor: the inline vesting datum + token bundle needs ~1.7 ADA
+      // of min-coin, above the library's 1.5 ADA default.
+      lockParts({ datum, networkId: this.networkId, minUtxoLovelace: 3_000_000n }),
       { payer: lockerWallet },
     );
     return { built, datum };
@@ -204,6 +206,8 @@ export class Vesting {
             redeemer: mConStr0([]),
             version: LANGUAGE_VERSION,
           },
+          // Same min-coin floor as the lock, for the continuation output.
+          minUtxoLovelace: 3_000_000n,
         }),
         guard.pubKey({ keyHash: beneficiaryKeyHash }),
         ...(args.attestationUtxo
