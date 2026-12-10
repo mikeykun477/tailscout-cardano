@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, tests, docs (aiken)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aiken-lang/setup-aiken@v1
+        with:
+          version: v1.1.24
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      # Cache fetched Aiken dependencies, keyed on the resolved lockfile so a
+      # dependency bump invalidates it.
+      - name: Cache Aiken packages
+        uses: actions/cache@v4
+        with:
+          path: build/packages
+          key: ${{ runner.os }}-aiken-${{ hashFiles('aiken.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-aiken-
+      # scripts/pbt-coverage.mjs reads the aiken report (no npm deps).
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Format, tests + label coverage, docs
+        run: just ci
