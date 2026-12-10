@@ -1,12 +1,10 @@
 # On-chain component (Aiken + contracts-library, beta)
 # Part of tailscout-cardano
 #
-# The Settings validator the gift card reads is not built here: it ships
-# precompiled in @contracts-library/meshjs. Deploy and update it from the
-# off-chain component (from the project root):
-#   just -f off-chain/Justfile settings-init
-#   just -f off-chain/Justfile pause
-#   just -f off-chain/Justfile unpause
+# TailVest validators: attestation_policy (mint), score_gate
+# (withdraw/publish), and linear_vesting (the ContractsLibrary reference
+# validator wrapped as-is). The build copies plutus.json to
+# ../blueprint/plutus.json — the contract the off-chain component binds to.
 
 build:
     @aiken build

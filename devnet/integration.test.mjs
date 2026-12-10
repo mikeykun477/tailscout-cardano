@@ -124,7 +124,19 @@ async function main() {
     if (validators.length === 0) {
       fail("../blueprint/plutus.json has no validators.");
     }
-    pass(`Blueprint loaded: ${validators.length} validator(s) ready to deploy against the devnet.`);
+    // TailVest deploys three validators; a blueprint without them is the
+    // wrong (or stale) build, and the off-chain e2e would fail obscurely.
+    const titles = validators.map((v) => v.title ?? "");
+    for (const required of [
+      "attestation_policy.mint",
+      "score_gate.withdraw",
+      "linear_vesting.spend",
+    ]) {
+      if (!titles.some((t) => t === required || t.endsWith(`.${required}`))) {
+        fail(`../blueprint/plutus.json is missing the TailVest validator "${required}".`);
+      }
+    }
+    pass(`Blueprint loaded: ${validators.length} validator(s) ready to deploy against the devnet (TailVest attestation policy, score gate, linear vesting present).`);
   } else {
     skip("No ../blueprint/plutus.json yet — build the on-chain component to deploy against the devnet.");
   }
