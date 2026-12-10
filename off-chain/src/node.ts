@@ -1,128 +1,198 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
 import {
   BlockfrostProvider,
   customNetwork,
+  KoiosProvider,
   MeshWallet,
   type NetworkInput,
   YaciProvider,
 } from "@meshsdk/core";
 
-import { GiftCardContract } from "./contract.js";
-import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings.js";
+import { KoiosClient, KOIOS_BASES, type KoiosNetwork } from "./scout/koios.js";
 
-// Node-only helpers: reading configuration from the environment, persisting the
-// Settings deployment, and wiring up a provider + wallet. Importing this in a
-// browser bundle would pull in `node:fs` (via dotenv); frontends import the
-// package root ("." → ./contract + ./settings), which already carries the
-// bundled blueprint, and build their own BrowserWallet.
-
-const NETWORK_IDS = { preview: 0, preprod: 0, mainnet: 1 } as const;
-export type Network = keyof typeof NETWORK_IDS;
-
-// How this project reaches the chain. The choice is driven entirely by the
-// shared ../.env, which is the cardano-init interface contract's connection
-// seam — this code never names the tool that wrote it:
+// Node-only helpers: environment configuration, providers, and wallets.
+// Importing this in a browser bundle would pull in `node:fs` (via dotenv);
+// frontends import the package root, which carries the bundled blueprint and
+// the transaction builders, and construct their own wallet.
 //
-//   • INDEXER_URL set → a local devnet is up (e.g. Yaci DevKit). Use a
-//     YaciProvider against its Blockfrost-compatible API; no Blockfrost project
-//     id is needed, and the devnet's faucet (YACI_ADMIN_URL) can fund wallets.
-//   • INDEXER_URL absent → talk to a public provider (Blockfrost), which needs
-//     BLOCKFROST_PROJECT_ID.
-export type ChainProvider = BlockfrostProvider | YaciProvider;
+// Configuration seam (see ../AGENTS.md): the shared ../.env carries the
+// connection details a local devnet publishes (INDEXER_URL, YACI_ADMIN_URL);
+// secrets live in the gitignored .env.local. Everything is read through the
+// environment — this module never names the tool that wrote a value.
+
+export type TailVestNetwork = "preprod" | "preview" | "mainnet" | "devnet";
+export type WalletRole = "agent" | "beneficiary" | "locker";
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
-  | { kind: "blockfrost"; projectId: string };
+  | { kind: "blockfrost"; projectId: string }
+  | { kind: "koios"; url: string };
 
-export type GiftCardEnv = {
-  network: Network;
+export type TailVestEnv = {
+  network: TailVestNetwork;
   networkId: 0 | 1;
+  /** Koios base URL for the scout (public networks; may be set for devnet). */
+  koiosUrl: string;
   provider: ProviderConfig;
-  mnemonic: string[];
+  mnemonics: Partial<Record<WalletRole, string[]>>;
+  /** Default score-gate threshold for new locks. */
+  threshold: number;
+  /** Default attestation lifetime in ms. */
+  attestTtlMs: number;
 };
 
 export type EnvResult =
-  | { ok: true; env: GiftCardEnv }
+  | { ok: true; env: TailVestEnv }
   | { ok: false; missing: string[] };
 
+const NETWORKS: Record<string, { networkId: 0 | 1; koios?: KoiosNetwork }> = {
+  preprod: { networkId: 0, koios: "preprod" },
+  preview: { networkId: 0, koios: "preview" },
+  mainnet: { networkId: 1, koios: "mainnet" },
+  devnet: { networkId: 0 },
+};
+
+function words(raw: string | undefined): string[] | undefined {
+  const trimmed = (raw ?? "").trim();
+  return trimmed === "" ? undefined : trimmed.split(/\s+/);
+}
+
 /**
- * Load configuration from the environment. Reads the given dotenv files (the
- * shared `../.env` for CARDANO_NETWORK + the infrastructure connection details,
- * and the gitignored `.env.local` for secrets) without overriding anything
- * already set in `process.env`.
+ * Load configuration from the environment. Reads the shared ../.env (the
+ * connection seam) and the gitignored .env.local (secrets) without overriding
+ * anything already set in `process.env`.
  *
- * Connecting to a local devnet (INDEXER_URL set): requires MNEMONIC.
- * Connecting to Blockfrost (INDEXER_URL absent): requires BLOCKFROST_PROJECT_ID
- * and MNEMONIC. CARDANO_NETWORK is optional (preview | preprod | mainnet;
- * default preview).
+ * - NETWORK: preprod (default) | preview | mainnet | devnet. When unset, a
+ *   published INDEXER_URL means devnet, otherwise preprod.
+ * - Provider: devnet → Yaci (INDEXER_URL, required); public networks →
+ *   Blockfrost when BLOCKFROST_KEY is set, otherwise the free public Koios
+ *   provider (KOIOS_URL overrides the base).
+ * - Wallets: AGENT_MNEMONIC / BENEFICIARY_MNEMONIC / LOCKER_MNEMONIC, each
+ *   falling back to MNEMONIC. A command that needs a wallet reports the
+ *   missing variable by name (see `requireMnemonic`).
  */
-export function loadEnv(
-  envFiles = ["../.env", ".env.local", ".env"],
-): EnvResult {
+export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult {
   for (const path of envFiles) {
     if (existsSync(path)) loadDotenv({ path, override: false });
   }
 
-  const network = (process.env.CARDANO_NETWORK ?? "preview") as Network;
-  const mnemonicRaw = process.env.MNEMONIC ?? "";
   const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
-
+  const rawNetwork = (
+    process.env.NETWORK ?? (indexerUrl ? "devnet" : "preprod")
+  ).toLowerCase();
   const missing: string[] = [];
-  if (!(network in NETWORK_IDS))
-    missing.push("CARDANO_NETWORK (one of preview|preprod|mainnet)");
+  const networkInfo = NETWORKS[rawNetwork];
+  if (!networkInfo) {
+    missing.push("NETWORK (one of preprod|preview|mainnet|devnet)");
+  }
+  const network = (networkInfo ? rawNetwork : "preprod") as TailVestNetwork;
 
-  // The connection seam: a local devnet (INDEXER_URL) wins over Blockfrost.
   let provider: ProviderConfig;
-  if (indexerUrl) {
+  if (network === "devnet") {
+    if (!indexerUrl) {
+      missing.push("INDEXER_URL (start a devnet: just -f ../devnet/Justfile dev)");
+    }
     const adminUrl = (process.env.YACI_ADMIN_URL ?? "").trim();
     provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
   } else {
-    const projectId = process.env.BLOCKFROST_PROJECT_ID ?? "";
-    if (!projectId)
-      missing.push("BLOCKFROST_PROJECT_ID (or start a local devnet: INDEXER_URL)");
-    provider = { kind: "blockfrost", projectId };
+    const blockfrostKey = (
+      process.env.BLOCKFROST_KEY ??
+      process.env.BLOCKFROST_PROJECT_ID ??
+      ""
+    ).trim();
+    provider = blockfrostKey
+      ? { kind: "blockfrost", projectId: blockfrostKey }
+      : { kind: "koios", url: koiosUrlFor(network) };
   }
 
-  // A signing wallet is needed in both modes.
-  if (!mnemonicRaw.trim()) missing.push("MNEMONIC");
+  const threshold = Number(process.env.THRESHOLD ?? "60");
+  if (!Number.isInteger(threshold) || threshold < 0 || threshold > 100) {
+    missing.push("THRESHOLD (integer 0..100)");
+  }
+  const attestTtlMs = Number(process.env.ATTEST_TTL_MS ?? "86400000");
+  if (!Number.isFinite(attestTtlMs) || attestTtlMs <= 0) {
+    missing.push("ATTEST_TTL_MS (positive milliseconds)");
+  }
+
   if (missing.length > 0) return { ok: false, missing };
 
+  const fallback = words(process.env.MNEMONIC);
   return {
     ok: true,
     env: {
       network,
-      networkId: NETWORK_IDS[network],
+      networkId: networkInfo!.networkId,
+      koiosUrl: koiosUrlFor(network),
       provider,
-      mnemonic: mnemonicRaw.trim().split(/\s+/),
+      mnemonics: {
+        agent: words(process.env.AGENT_MNEMONIC) ?? fallback,
+        beneficiary: words(process.env.BENEFICIARY_MNEMONIC) ?? fallback,
+        locker: words(process.env.LOCKER_MNEMONIC) ?? fallback,
+      },
+      threshold,
+      attestTtlMs,
     },
   };
 }
 
+function koiosUrlFor(network: TailVestNetwork): string {
+  const override = (process.env.KOIOS_URL ?? "").trim();
+  if (override) return override.replace(/\/+$/, "");
+  const koios = NETWORKS[network]?.koios;
+  return koios ? KOIOS_BASES[koios] : KOIOS_BASES.preprod;
+}
+
+const ROLE_ENV: Record<WalletRole, string> = {
+  agent: "AGENT_MNEMONIC",
+  beneficiary: "BENEFICIARY_MNEMONIC",
+  locker: "LOCKER_MNEMONIC",
+};
+
+/** The mnemonic for a role, or a named-configuration error. */
+export function requireMnemonic(env: TailVestEnv, role: WalletRole): string[] {
+  const mnemonic = env.mnemonics[role];
+  if (!mnemonic) {
+    throw new Error(
+      `Missing ${ROLE_ENV[role]} (or MNEMONIC) — set it in .env.local; see .env.example.`,
+    );
+  }
+  return mnemonic;
+}
+
+/** Any chain provider TailVest talks to. */
+export type ChainProvider = BlockfrostProvider | YaciProvider | KoiosProvider;
+
 /** Construct the chain provider described by the resolved environment. */
-export function createProvider(config: ProviderConfig): ChainProvider {
+export function createProvider(env: TailVestEnv): ChainProvider {
+  const config = env.provider;
   if (config.kind === "yaci") {
-    // Two-arg form wires up the faucet/topup admin API when available.
     return config.adminUrl
       ? new YaciProvider(config.url, config.adminUrl)
       : new YaciProvider(config.url);
   }
-  return new BlockfrostProvider(config.projectId);
+  if (config.kind === "blockfrost") return new BlockfrostProvider(config.projectId);
+  return new KoiosProvider(config.url);
+}
+
+/** A Koios client for the scout, pointed at the environment's Koios base. */
+export function createKoiosClient(env: TailVestEnv): KoiosClient {
+  return new KoiosClient(env.koiosUrl);
 }
 
 /**
- * The network to build for. A public network is known by name. A local
- * devnet is described as a `customNetwork` with its own slot clock (it
- * restarts with a new genesis): its slot length and epoch length from the
- * indexer's `/genesis` when it serves one (else 1 s slots), and its start from
- * the latest block's time and slot.
+ * The network to build transactions for. A public network is known by name. A
+ * local devnet is described as a `customNetwork` with its own slot clock (it
+ * restarts with a new genesis): slot length and epoch length from the
+ * indexer's `/genesis` when served (else 1 s slots), start derived from the
+ * latest block's time and slot.
  */
 export async function resolveNetwork(
-  env: GiftCardEnv,
+  env: TailVestEnv,
   provider: ChainProvider,
 ): Promise<NetworkInput> {
-  if (env.provider.kind !== "yaci") return env.network;
+  if (env.provider.kind !== "yaci") return env.network as NetworkInput;
 
   let slotLengthMs = 1000;
   let epochLength = 432000;
@@ -151,74 +221,39 @@ export async function resolveNetwork(
 }
 
 /**
- * Where the Settings deployment is persisted. It names public chain data (a
- * seed UTxO and a key hash), so committing it is safe; it is per network, and
- * a reset devnet needs a fresh `just settings-init`.
+ * Wire up a mnemonic-backed MeshWallet for a role. The wallet and the
+ * contracts must share one provider object: MeshWallet reads UTxOs through
+ * the provider's shared cache (10 s), and a submit clears that cache, so the
+ * next build sees the UTxOs the last one spent as gone.
  */
-export const DEPLOYMENT_FILE = "settings.json";
-
-export function loadDeployment(path = DEPLOYMENT_FILE): SettingsDeployment | null {
-  if (!existsSync(path)) return null;
-  return JSON.parse(readFileSync(path, "utf-8")) as SettingsDeployment;
-}
-
-export function saveDeployment(
-  deployment: SettingsDeployment,
-  path = DEPLOYMENT_FILE,
-): void {
-  writeFileSync(path, `${JSON.stringify(deployment, null, 2)}\n`);
-}
-
-/**
- * Wire up a provider (Yaci devnet or Blockfrost, per the environment) and a
- * mnemonic-backed MeshWallet. The wallet is initialized and ready to use.
- */
-export async function createWalletFromEnv(env: GiftCardEnv): Promise<{
-  wallet: MeshWallet;
-  provider: ChainProvider;
-}> {
-  // The wallet and the contracts share this one provider object on purpose:
-  // MeshWallet reads its UTxOs through the provider's shared cache (kept for
-  // 10 s), and a submit clears that cache, so the next build sees the UTxOs
-  // the last one spent as gone.
-  const provider = createProvider(env.provider);
+export async function createWallet(
+  env: TailVestEnv,
+  provider: ChainProvider,
+  role: WalletRole,
+): Promise<MeshWallet> {
   const wallet = new MeshWallet({
     networkId: env.networkId,
     fetcher: provider,
     submitter: provider,
-    key: { type: "mnemonic", words: env.mnemonic },
+    key: { type: "mnemonic", words: requireMnemonic(env, role) },
   });
   await wallet.init();
-  return { wallet, provider };
+  return wallet;
 }
 
 /**
- * Wire up the provider, the wallet, the Settings instance in `deployment`, and
- * a GiftCardContract gated by it. Backend convenience; a frontend constructs
- * ProtocolSettings / GiftCardContract directly with its own wallet.
+ * The chain's "now": the latest block's time (POSIX ms). Validity ranges built
+ * from it never start ahead of the slot the node checks them against.
  */
-export async function createGiftCardContractFromEnv(options: {
-  env: GiftCardEnv;
-  deployment: SettingsDeployment;
-}): Promise<{
-  contract: GiftCardContract;
-  settings: ProtocolSettings;
-  wallet: MeshWallet;
-  provider: ChainProvider;
-}> {
-  const { env, deployment } = options;
-  const { wallet, provider } = await createWalletFromEnv(env);
-  const network = await resolveNetwork(env, provider);
-
-  const settings = new ProtocolSettings({ provider, wallet, network, deployment });
-  const contract = new GiftCardContract({
-    provider,
-    network,
-    wallet,
-    settings: settings.ref,
-  });
-
-  return { contract, settings, wallet, provider };
+export async function chainTime(
+  env: TailVestEnv,
+  provider: ChainProvider,
+): Promise<number> {
+  if (provider instanceof KoiosProvider) {
+    return (await createKoiosClient(env).tip()).block_time * 1000;
+  }
+  const block = await provider.get("blocks/latest");
+  return Number(block.time) * 1000;
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -258,6 +293,7 @@ export async function waitForTx(
  * validity range starting there is accepted.
  */
 export async function waitUntil(
+  env: TailVestEnv,
   provider: ChainProvider,
   time: number,
   timeoutMs = 600_000,
@@ -265,7 +301,7 @@ export async function waitUntil(
   const ms = time - Date.now();
   if (ms > 0) await wait(ms);
   const deadline = Date.now() + timeoutMs;
-  while ((await chainTime(provider)) < time) {
+  while ((await chainTime(env, provider)) < time) {
     if (Date.now() > deadline) throw new Error("the chain did not advance in time");
     await wait(2000);
   }
@@ -273,11 +309,8 @@ export async function waitUntil(
 
 /**
  * On a local Yaci devnet, fund an address from the built-in faucet so a fresh
- * wallet has something to spend. No-op on Blockfrost (use a pre-funded wallet
- * there). Requires YACI_ADMIN_URL to have been published to ../.env by the
- * devnet's `just dev`.
- *
- * `ada` is the amount in **ADA** (Yaci's topup unit), not lovelace.
+ * wallet has something to spend. No-op elsewhere. `ada` is in ADA (Yaci's
+ * topup unit), not lovelace.
  */
 export async function topupOnDevnet(
   provider: ChainProvider,

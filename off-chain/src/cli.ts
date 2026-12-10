@@ -1,73 +1,84 @@
-import { getBundledValidators, hasBundledBlueprint } from "./contract.js";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+
+import type { BuiltTx } from "@meshsdk/core";
+import { resolvePaymentKeyHash } from "@meshsdk/core";
+import { vestedQuantity, type VestingDatum } from "@contracts-library/meshjs";
+
+import { Attester, selectAttestation } from "./attest.js";
 import {
-  createGiftCardContractFromEnv,
-  createWalletFromEnv,
-  DEPLOYMENT_FILE,
-  type GiftCardEnv,
-  loadDeployment,
+  getBundledValidators,
+  hasBundledBlueprint,
+  TailVestScripts,
+} from "./blueprint.js";
+import { sha256Hex } from "./sha256.js";
+import { scanToken } from "./scout/index.js";
+import {
+  type ChainProvider,
+  chainTime,
+  createKoiosClient,
+  createProvider,
+  createWallet,
   loadEnv,
   resolveNetwork,
-  saveDeployment,
+  type TailVestEnv,
   topupOnDevnet,
   waitForTx,
-  waitUntil,
 } from "./node.js";
-import { launchSettings } from "./settings.js";
+import { deriveGateContext, type GateContext, Vesting } from "./vest.js";
 
-// Runnable entry point for `just dev` / `npm start` and the Settings and gift
-// card commands. It submits real transactions when the blueprint is bundled and
-// the required environment variables are present, and degrades to guidance
-// otherwise. The blueprint is bundled from ../blueprint/plutus.json before this
-// runs (the npm "pre" hooks call scripts/bundle-blueprint.mjs).
+// Runnable entry point for TailVest commands (`npm start`, the off-chain
+// Justfile). It submits real transactions when the blueprint is bundled and
+// the required environment is present, and degrades to guidance otherwise.
 //
-//   npm start                                 # status: blueprint + env + settings
-//   npx tsx src/cli.ts settings-init [delayMs] # launch the Settings instance
-//   npx tsx src/cli.ts pause | unpause         # propose + apply the pause flag
-//   npx tsx src/cli.ts create <name> <lovelace>
-//   npx tsx src/cli.ts redeem <createTxHash>
+//   npm start                                   # status
+//   npx tsx src/cli.ts scout scan [policy nameHex]
+//   npx tsx src/cli.ts scout attest <policy> <nameHex> [--score N] [--ttl-ms N]
+//   npx tsx src/cli.ts gate register <policy> <nameHex> [threshold]
+//   npx tsx src/cli.ts vest lock <policy> <nameHex> <amount> <durationSec> [recoveryDelaySec] [threshold]
+//   npx tsx src/cli.ts vest claim [lockTxHash]
+//   npx tsx src/cli.ts vest cancel [lockTxHash]
+//
+// `vest lock` saves the public lock terms to tailvest-state.json; claim and
+// cancel read it (the datum itself is re-read from the chain UTxO).
 
-async function printStatus(): Promise<void> {
-  if (!hasBundledBlueprint()) {
-    console.log("No blueprint bundled.");
-    console.log(
-      "Build the on-chain component first:  just -f ../on-chain/Justfile build",
-    );
-    return;
-  }
+const STATE_FILE = "tailvest-state.json";
 
-  const { giftCard, redeem } = getBundledValidators();
-  console.log("Bundled on-chain blueprint:");
-  console.log(`  gift_card (mint):  ${giftCard.length} hex chars`);
-  console.log(`  redeem    (spend): ${redeem.length} hex chars`);
-  console.log("");
+type LockState = {
+  tokenPolicy: string;
+  tokenName: string;
+  threshold: number;
+  lockTxHash: string;
+  datum: {
+    beneficiary: { kind: "key" | "script"; hash: string };
+    locker: { kind: "key" | "script"; hash: string };
+    vesting: { policyId: string; assetName: string; total: string }[];
+    startTime: number;
+    endTime: number;
+    recoveryTime: number;
+  };
+};
 
-  const env = loadEnv();
-  if (!env.ok) {
-    console.log("To submit transactions, set the following (see .env.example):");
-    for (const key of env.missing) console.log(`  - ${key}`);
-    return;
-  }
-
-  const deployment = loadDeployment();
-  if (deployment === null) {
-    console.log("Environment ready. No Settings instance yet; launch one with:");
-    console.log("  npx tsx src/cli.ts settings-init");
-    return;
-  }
-  const { settings } = await createGiftCardContractFromEnv({ env: env.env, deployment });
-  try {
-    const state = await settings.read();
-    console.log(`Settings: pause_protocol = ${state.paused}`);
-    if (state.pending) {
-      const at = new Date(state.pending.applyAfter).toISOString();
-      console.log(`  pending: pause_protocol = ${state.pending.paused} (apply after ${at})`);
-    }
-  } catch (err) {
-    console.log(err instanceof Error ? err.message : String(err));
-  }
+function saveState(state: LockState): void {
+  writeFileSync(STATE_FILE, `${JSON.stringify(state, null, 2)}\n`);
 }
 
-function requireEnv(): GiftCardEnv {
+function loadState(): LockState | null {
+  if (!existsSync(STATE_FILE)) return null;
+  return JSON.parse(readFileSync(STATE_FILE, "utf-8")) as LockState;
+}
+
+function stateDatum(state: LockState): VestingDatum {
+  return {
+    beneficiary: state.datum.beneficiary,
+    locker: state.datum.locker,
+    vesting: state.datum.vesting.map((a) => ({ ...a, total: BigInt(a.total) })),
+    startTime: state.datum.startTime,
+    endTime: state.datum.endTime,
+    recoveryTime: state.datum.recoveryTime,
+  };
+}
+
+function requireEnv(): TailVestEnv {
   if (!hasBundledBlueprint()) {
     throw new Error(
       "No blueprint bundled. Build on-chain first: " +
@@ -77,170 +88,422 @@ function requireEnv(): GiftCardEnv {
   const env = loadEnv();
   if (!env.ok) {
     throw new Error(
-      `Missing required configuration: ${env.missing.join(", ")}. ` +
-        "See .env.example.",
+      `Missing required configuration: ${env.missing.join(", ")}. See .env.example.`,
     );
   }
   return env.env;
 }
 
-async function connect() {
+type Connected = {
+  env: TailVestEnv;
+  provider: ChainProvider;
+  scripts: TailVestScripts;
+  vesting: Vesting;
+};
+
+async function connect(): Promise<Connected> {
   const env = requireEnv();
-  const deployment = loadDeployment();
-  if (deployment === null) {
-    throw new Error(
-      `No Settings instance (${DEPLOYMENT_FILE} missing). Launch one first: ` +
-        "npx tsx src/cli.ts settings-init",
-    );
-  }
-  return createGiftCardContractFromEnv({ env, deployment });
+  const provider = createProvider(env);
+  const network = await resolveNetwork(env, provider);
+  const scripts = new TailVestScripts();
+  return {
+    env,
+    provider,
+    scripts,
+    vesting: new Vesting({ provider, network, networkId: env.networkId, scripts }),
+  };
 }
 
-async function settingsInit(applyDelay: number): Promise<void> {
-  const env = requireEnv();
-  const { wallet, provider } = await createWalletFromEnv(env);
-
-  // On a local devnet, top the wallet up from the faucet so a fresh wallet has
-  // funds + collateral. Amount is in ADA. No-op (and not needed) on Blockfrost.
-  const address = await wallet.getChangeAddress();
-  if (await topupOnDevnet(provider, address, "10000")) {
-    console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
-  }
-
-  const { built, deployment } = await launchSettings({
-    provider,
-    wallet,
-    network: await resolveNetwork(env, provider),
-    applyDelay,
+/** Derive the gate context; needs the agent and beneficiary key hashes. */
+async function gateFor(
+  { env, provider, scripts }: Connected,
+  tokenPolicy: string,
+  tokenName: string,
+  threshold: number,
+): Promise<GateContext> {
+  const agent = await createWallet(env, provider, "agent");
+  const beneficiary = await createWallet(env, provider, "beneficiary");
+  return deriveGateContext(scripts, {
+    agentKeyHash: resolvePaymentKeyHash(await agent.getChangeAddress()),
+    threshold,
+    tokenPolicy,
+    tokenName,
+    beneficiaryKeyHash: resolvePaymentKeyHash(await beneficiary.getChangeAddress()),
   });
+}
+
+async function submitAndWait(
+  provider: ChainProvider,
+  built: BuiltTx,
+  address?: string,
+): Promise<string> {
   await built.sign();
   await built.submit();
-  const { txHash } = built;
-  await waitForTx(provider, txHash, address);
-  saveDeployment(deployment);
-
-  console.log("Settings launched with pause_protocol = false.");
-  console.log(`  tx: ${txHash}`);
-  console.log(`  saved to ${DEPLOYMENT_FILE}; gift cards are bound to it.`);
+  await waitForTx(provider, built.txHash, address);
+  return built.txHash;
 }
 
-async function setPaused(paused: boolean): Promise<void> {
-  const { settings, provider, wallet } = await connect();
-  const address = await wallet.getChangeAddress();
-
-  // The settings validator rejects a proposal that doesn't change the value.
-  const state = await settings.read();
-  if (state.paused === paused && state.pending === null) {
-    console.log(`Already pause_protocol = ${paused}; nothing to do.`);
+async function printStatus(): Promise<void> {
+  if (!hasBundledBlueprint()) {
+    console.log("No blueprint bundled.");
+    console.log("Build the on-chain component first:  just -f ../on-chain/Justfile build");
     return;
   }
+  const validators = getBundledValidators();
+  const scripts = new TailVestScripts(validators);
+  console.log("Bundled on-chain blueprint (TailVest):");
+  console.log(`  attestation_policy (mint):     ${validators.attestationPolicy.length} hex chars`);
+  console.log(`  score_gate (withdraw/publish): ${validators.scoreGate.length} hex chars`);
+  console.log(`  linear_vesting (spend):        ${validators.linearVesting.length} hex chars`);
+  console.log(`  vesting script hash:           ${scripts.vestingScriptHash()}`);
+  console.log("");
 
-  let applyAfter: number;
-  if (state.pending?.paused === paused) {
-    applyAfter = state.pending.applyAfter;
-    console.log(`pause_protocol = ${paused} is already proposed; applying it.`);
-  } else {
-    const proposal = await settings.proposePaused(paused);
-    await proposal.built.sign();
-    await proposal.built.submit();
-    const proposeTx = proposal.built.txHash;
-    console.log(`Proposed pause_protocol = ${paused}.`);
-    console.log(`  tx: ${proposeTx}`);
-    await waitForTx(provider, proposeTx, address);
-    applyAfter = proposal.applyAfter;
+  const env = loadEnv();
+  if (!env.ok) {
+    console.log("To submit transactions, set the following (see .env.example):");
+    for (const key of env.missing) console.log(`  - ${key}`);
+    return;
+  }
+  console.log(`Network: ${env.env.network} (provider: ${env.env.provider.kind})`);
+  console.log(`Koios:   ${env.env.koiosUrl}`);
+  for (const role of ["agent", "beneficiary", "locker"] as const) {
+    console.log(`  ${role} wallet: ${env.env.mnemonics[role] ? "configured" : "not configured"}`);
+  }
+  const state = loadState();
+  if (state) {
+    console.log("");
+    console.log(`Lock state (${STATE_FILE}): token ${state.tokenPolicy}/${state.tokenName}`);
+    console.log(`  lock tx: ${state.lockTxHash}, threshold ${state.threshold}`);
+  }
+}
+
+async function scoutScan(policyId?: string, assetName?: string): Promise<void> {
+  const env = requireEnv();
+  const client = createKoiosClient(env);
+  if (policyId && assetName) {
+    const scan = await scanToken(client, policyId, assetName);
+    console.log(scan.briefMarkdown);
+    console.log(`Brief SHA-256: ${scan.briefHash}`);
+    return;
+  }
+  const assets = await client.assetList(5, 0);
+  console.log("Scanning the first assets in the Koios registry…\n");
+  for (const asset of assets) {
+    try {
+      const scan = await scanToken(client, asset.policy_id, asset.asset_name);
+      console.log(
+        `${(asset.asset_name_ascii ?? asset.asset_name).padEnd(24)} ` +
+          `score ${String(scan.result.score).padStart(3)}  ${scan.result.verdict}`,
+      );
+    } catch (err) {
+      console.log(
+        `${asset.asset_name}: scan failed (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  }
+}
+
+async function scoutAttest(
+  policyId: string,
+  assetName: string,
+  options: { score?: number; ttlMs?: number },
+): Promise<void> {
+  const { env, provider, scripts } = await connect();
+  const network = await resolveNetwork(env, provider);
+  const agentWallet = await createWallet(env, provider, "agent");
+  const agentAddress = await agentWallet.getChangeAddress();
+  if (await topupOnDevnet(provider, agentAddress, "10000")) {
+    console.log(`Funded ${agentAddress.slice(0, 20)}… from the devnet faucet.`);
   }
 
-  console.log(`Waiting until ${new Date(applyAfter).toISOString()} to apply it…`);
-  await waitUntil(provider, applyAfter);
+  // Score from Koios when reachable; --score overrides (and is required on a
+  // devnet, where Koios does not know the token). The brief is saved either
+  // way: its hash is what the attestation anchors.
+  let score = options.score;
+  let briefHash: string;
+  let briefJson: string;
+  let briefMarkdown: string;
+  if (score === undefined) {
+    const scan = await scanToken(createKoiosClient(env), policyId, assetName);
+    score = scan.result.score;
+    briefHash = scan.briefHash;
+    briefJson = scan.briefJson;
+    briefMarkdown = scan.briefMarkdown;
+    console.log(`Scout score: ${score} (${scan.result.verdict})`);
+  } else {
+    briefJson = JSON.stringify({
+      methodology: "manual-override",
+      token: { policyId, assetName },
+      score,
+    });
+    briefHash = sha256Hex(briefJson);
+    briefMarkdown = `# TailScout brief (manual score)\n\nToken ${policyId}/${assetName}: score ${score}/100 (manual override).\n`;
+    console.log(`Manual score: ${score}`);
+  }
 
-  const apply = await settings.apply();
-  await apply.sign();
-  await apply.submit();
-  const applyTx = apply.txHash;
-  await waitForTx(provider, applyTx, address);
-  console.log(`Applied: pause_protocol = ${paused}.`);
-  console.log(`  tx: ${applyTx}`);
-}
+  const issuedAt = await chainTime(env, provider);
+  const expiresAt = issuedAt + (options.ttlMs ?? env.attestTtlMs);
+  const attester = new Attester({ provider, network, agentWallet, scripts });
+  const built = await attester.buildAttestTx({
+    tokenPolicy: policyId,
+    tokenName: assetName,
+    score,
+    briefHash,
+    issuedAt,
+    expiresAt,
+  });
+  const txHash = await submitAndWait(provider, built, agentAddress);
 
-async function create(tokenName: string, lovelace: string): Promise<void> {
-  const { contract, wallet, provider } = await connect();
+  mkdirSync("briefs", { recursive: true });
+  const stem = `briefs/${policyId.slice(0, 12)}-${assetName}-${issuedAt}`;
+  writeFileSync(`${stem}.json`, `${briefJson}\n`);
+  writeFileSync(`${stem}.md`, briefMarkdown);
 
-  const address = await wallet.getChangeAddress();
-  const topped = await topupOnDevnet(provider, address, "10000"); // 10,000 ADA
-  if (topped) console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
-
-  const built = await contract.createGiftCard(tokenName, { lovelace: BigInt(lovelace) });
-  await built.sign(); // the wallet signs
-  await built.submit();
-  const { txHash } = built;
-  await waitForTx(provider, txHash, address);
-
-  console.log(`Gift card "${tokenName}" created.`);
+  const { policyId: attestationPolicy } = await attester.policy();
+  console.log("Attestation minted.");
   console.log(`  tx: ${txHash}`);
-  console.log("Redeem it with:");
-  console.log(`  npx tsx src/cli.ts redeem ${txHash}`);
+  console.log(`  attestation policy: ${attestationPolicy}`);
+  console.log(`  score: ${score}, brief SHA-256: ${briefHash}`);
+  console.log(`  expires: ${new Date(expiresAt).toISOString()}`);
+  console.log(`  brief saved: ${stem}.json / .md`);
 }
 
-async function redeem(createTxHash: string): Promise<void> {
-  const { contract, provider, wallet } = await connect();
+async function gateRegister(
+  policyId: string,
+  assetName: string,
+  threshold: number,
+): Promise<void> {
+  const connected = await connect();
+  const gate = await gateFor(connected, policyId, assetName, threshold);
+  const payer = await createWallet(connected.env, connected.provider, "locker");
+  const payerAddress = await payer.getChangeAddress();
+  if (await topupOnDevnet(connected.provider, payerAddress, "10000")) {
+    console.log(`Funded ${payerAddress.slice(0, 20)}… from the devnet faucet.`);
+  }
+  const built = await connected.vesting.buildRegisterGateTx(payer, gate);
+  const txHash = await submitAndWait(connected.provider, built, payerAddress);
+  console.log("Score gate stake credential registered.");
+  console.log(`  tx: ${txHash}`);
+  console.log(`  gate hash: ${gate.gate.hash}`);
+  console.log(`  reward address: ${connected.vesting.gateRewardAddress(gate)}`);
+}
 
-  const giftCardUtxo = await contract.getGiftCardUtxo(createTxHash);
-  if (giftCardUtxo === undefined) {
+async function vestLock(
+  policyId: string,
+  assetName: string,
+  amount: bigint,
+  durationSec: number,
+  recoveryDelaySec: number,
+  threshold: number,
+): Promise<void> {
+  const connected = await connect();
+  const { env, provider, vesting } = connected;
+  const gate = await gateFor(connected, policyId, assetName, threshold);
+  const locker = await createWallet(env, provider, "locker");
+  const lockerAddress = await locker.getChangeAddress();
+  if (await topupOnDevnet(provider, lockerAddress, "10000")) {
+    console.log(`Funded ${lockerAddress.slice(0, 20)}… from the devnet faucet.`);
+  }
+
+  const startTime = await chainTime(env, provider);
+  const endTime = startTime + durationSec * 1000;
+  const recoveryTime = endTime + recoveryDelaySec * 1000;
+  const { built, datum } = await vesting.buildLockTx(locker, gate, {
+    amount,
+    startTime,
+    endTime,
+    recoveryTime,
+  });
+  const txHash = await submitAndWait(provider, built, lockerAddress);
+
+  saveState({
+    tokenPolicy: policyId.toLowerCase(),
+    tokenName: assetName.toLowerCase(),
+    threshold,
+    lockTxHash: txHash,
+    datum: {
+      beneficiary: datum.beneficiary,
+      locker: datum.locker,
+      vesting: datum.vesting.map((a) => ({ ...a, total: a.total.toString() })),
+      startTime: datum.startTime,
+      endTime: datum.endTime,
+      recoveryTime: datum.recoveryTime,
+    },
+  });
+
+  console.log(`Locked ${amount} of ${policyId}/${assetName} under score-gated vesting.`);
+  console.log(`  tx: ${txHash}`);
+  console.log(`  vesting address: ${vesting.vestingAddress()}`);
+  console.log(`  gate hash (beneficiary): ${gate.gate.hash}, threshold ${threshold}`);
+  console.log(`  schedule: ${new Date(startTime).toISOString()} → ${new Date(endTime).toISOString()}`);
+  console.log(`  recovery after: ${new Date(recoveryTime).toISOString()}`);
+  console.log(`  state saved to ${STATE_FILE}`);
+  console.log("Register the gate once (if not done), attest, then claim:");
+  console.log(`  npx tsx src/cli.ts gate register ${policyId} ${assetName} ${threshold}`);
+  console.log(`  npx tsx src/cli.ts scout attest ${policyId} ${assetName}`);
+  console.log("  npx tsx src/cli.ts vest claim");
+}
+
+async function vestClaim(lockTxHashArg?: string): Promise<void> {
+  const connected = await connect();
+  const { env, provider, vesting, scripts } = connected;
+  const state = loadState();
+  const lockTxHash = lockTxHashArg ?? state?.lockTxHash;
+  if (!lockTxHash || !state) {
     throw new Error(
-      `No gift-card UTxO (output with an inline datum) found in tx ${createTxHash}.`,
+      `No lock state (${STATE_FILE} missing). Run \`vest lock\` first, or pass a lock tx hash with state present.`,
     );
   }
+  const gate = await gateFor(connected, state.tokenPolicy, state.tokenName, state.threshold);
+  const datum = stateDatum(state);
+  const vestingUtxo =
+    (await vesting.findLiveVestingUtxo(datum)) ??
+    (await vesting.findVestingUtxo(lockTxHash));
+  if (!vestingUtxo) {
+    throw new Error("No live vesting UTxO found for the locked datum (fully claimed or cancelled?).");
+  }
 
-  const built = await contract.redeemGiftCard(giftCardUtxo);
-  await built.sign();
-  await built.submit();
-  const { txHash } = built;
-  await waitForTx(provider, txHash, await wallet.getChangeAddress());
+  const network = await resolveNetwork(env, provider);
+  const agentWallet = await createWallet(env, provider, "agent");
+  const attester = new Attester({ provider, network, agentWallet, scripts });
+  const now = await chainTime(env, provider);
+  const attestation = selectAttestation(
+    await attester.listAttestations(),
+    state.tokenPolicy,
+    state.tokenName,
+    now,
+  );
+  if (!attestation) {
+    throw new Error(
+      "No fresh attestation for this token. Run `scout attest` first — the gate " +
+        "rejects claims without one.",
+    );
+  }
+  console.log(
+    `Attestation: score ${attestation.datum.score} (threshold ${state.threshold}), ` +
+      `expires ${new Date(attestation.datum.expiresAt).toISOString()}`,
+  );
 
-  console.log("Gift card redeemed; assets released to your wallet.");
+  const beneficiary = await createWallet(env, provider, "beneficiary");
+  const beneficiaryAddress = await beneficiary.getChangeAddress();
+  if (await topupOnDevnet(provider, beneficiaryAddress, "10000")) {
+    console.log(`Funded ${beneficiaryAddress.slice(0, 20)}… from the devnet faucet.`);
+  }
+
+  let built: BuiltTx;
+  try {
+    built = await vesting.buildClaimTx(beneficiary, gate, {
+      vestingUtxo,
+      datum,
+      attestationUtxo: attestation.utxo,
+      validFrom: now,
+    });
+  } catch (err) {
+    throw new Error(
+      `Claim rejected during script evaluation — the score gate did not approve ` +
+        `(score ${attestation.datum.score} vs threshold ${state.threshold}, or the ` +
+        `attestation is stale). Builder said: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const txHash = await submitAndWait(provider, built, beneficiaryAddress);
+  const asset = datum.vesting[0]!;
+  const vested = vestedQuantity(asset.total, datum.startTime, datum.endTime, now);
+  const continuation = await vesting.findVestingUtxo(txHash);
+  console.log("Claim succeeded.");
   console.log(`  tx: ${txHash}`);
+  console.log(`  vested so far: ${vested} of ${asset.total}`);
+  console.log(
+    continuation
+      ? `  continuation locked: ${continuation.input.txHash}#${continuation.input.outputIndex}`
+      : "  fully vested — no continuation (vesting complete)",
+  );
+}
+
+async function vestCancel(lockTxHashArg?: string): Promise<void> {
+  const connected = await connect();
+  const { env, provider, vesting } = connected;
+  const state = loadState();
+  const lockTxHash = lockTxHashArg ?? state?.lockTxHash;
+  if (!lockTxHash || !state) {
+    throw new Error(`No lock state (${STATE_FILE} missing). Run \`vest lock\` first.`);
+  }
+  const datum = stateDatum(state);
+  const vestingUtxo =
+    (await vesting.findLiveVestingUtxo(datum)) ??
+    (await vesting.findVestingUtxo(lockTxHash));
+  if (!vestingUtxo) throw new Error("No live vesting UTxO found for the locked datum.");
+
+  const now = await chainTime(env, provider);
+  if (now <= datum.recoveryTime) {
+    throw new Error(
+      `Cannot cancel yet: recovery time is ${new Date(datum.recoveryTime).toISOString()} ` +
+        `(chain time ${new Date(now).toISOString()}).`,
+    );
+  }
+  const locker = await createWallet(env, provider, "locker");
+  const lockerAddress = await locker.getChangeAddress();
+  const built = await vesting.buildCancelTx(locker, {
+    vestingUtxo,
+    datum,
+    validFrom: now,
+  });
+  const txHash = await submitAndWait(provider, built, lockerAddress);
+  console.log("Vesting cancelled; the remainder returned to the locker.");
+  console.log(`  tx: ${txHash}`);
+}
+
+function parseScoreOptions(args: string[]): { score?: number; ttlMs?: number } {
+  const options: { score?: number; ttlMs?: number } = {};
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--score") options.score = Number(args[++i]);
+    else if (args[i] === "--ttl-ms") options.ttlMs = Number(args[++i]);
+    else throw new Error(`Unknown option "${args[i]}" (use --score N / --ttl-ms N)`);
+  }
+  if (options.score !== undefined && (!Number.isInteger(options.score) || options.score < 0 || options.score > 100)) {
+    throw new Error("--score must be an integer in 0..100");
+  }
+  return options;
 }
 
 async function main(): Promise<void> {
-  const [command, ...args] = process.argv.slice(2);
+  const [command, sub, ...args] = process.argv.slice(2);
 
-  switch (command) {
-    case undefined:
-    case "status":
-      await printStatus();
-      break;
-    case "settings-init": {
-      const delay = Number(args[0] ?? "0");
-      if (!Number.isSafeInteger(delay) || delay < 0) {
-        throw new Error("usage: settings-init [applyDelayMs]");
-      }
-      await settingsInit(delay);
-      break;
-    }
-    case "pause":
-      await setPaused(true);
-      break;
-    case "unpause":
-      await setPaused(false);
-      break;
-    case "create":
-      if (args.length < 2) {
-        throw new Error("usage: create <tokenName> <lovelace>");
-      }
-      await create(args[0]!, args[1]!);
-      break;
-    case "redeem":
-      if (args.length < 1) {
-        throw new Error("usage: redeem <createTxHash>");
-      }
-      await redeem(args[0]!);
-      break;
-    default:
-      throw new Error(
-        `Unknown command "${command}". ` +
-          "Use: status | settings-init | pause | unpause | create | redeem",
-      );
+  if (command === undefined || command === "status") return printStatus();
+
+  if (command === "scout" && sub === "scan") {
+    return scoutScan(args[0], args[1]);
   }
+  if (command === "scout" && sub === "attest") {
+    if (args.length < 2) throw new Error("usage: scout attest <policy> <nameHex> [--score N] [--ttl-ms N]");
+    return scoutAttest(args[0]!, args[1]!, parseScoreOptions(args.slice(2)));
+  }
+  if (command === "gate" && sub === "register") {
+    if (args.length < 2) throw new Error("usage: gate register <policy> <nameHex> [threshold]");
+    const env = requireEnv();
+    return gateRegister(args[0]!, args[1]!, args[2] ? Number(args[2]) : env.threshold);
+  }
+  if (command === "vest" && sub === "lock") {
+    if (args.length < 4) {
+      throw new Error("usage: vest lock <policy> <nameHex> <amount> <durationSec> [recoveryDelaySec] [threshold]");
+    }
+    const env = requireEnv();
+    const durationSec = Number(args[3]);
+    return vestLock(
+      args[0]!,
+      args[1]!,
+      BigInt(args[2]!),
+      durationSec,
+      args[4] ? Number(args[4]) : durationSec,
+      args[5] ? Number(args[5]) : env.threshold,
+    );
+  }
+  if (command === "vest" && sub === "claim") return vestClaim(args[0]);
+  if (command === "vest" && sub === "cancel") return vestCancel(args[0]);
+
+  throw new Error(
+    `Unknown command "${[command, sub].filter(Boolean).join(" ")}". ` +
+      "Use: status | scout scan | scout attest | gate register | vest lock | vest claim | vest cancel",
+  );
 }
 
 main().catch((err) => {
