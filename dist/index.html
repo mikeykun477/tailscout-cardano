@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TailVest — score-gated vesting for Cardano token launches</title>
+<meta name="description" content="TailVest locks Cardano launch allocations in ContractsLibrary linear vesting behind a score gate: tranches unlock only while a fresh TailScout attestation rates the token at or above the chosen threshold." />
+<link rel="stylesheet" href="style.css" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='42' fill='%230b3d91'/%3E%3Ccircle cx='50' cy='50' r='16' fill='%2338e1c6'/%3E%3C/svg%3E" />
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="#top"><span class="brand-dot"></span>TailVest</a>
+    <nav class="nav">
+      <a href="#launches">Launches</a>
+      <a href="#brief">Token brief</a>
+      <a href="#gate">Gate simulator</a>
+      <a href="#create">Create vesting</a>
+      <a href="#evidence">Evidence</a>
+    </nav>
+    <button id="walletBtn" class="btn btn-ghost" type="button">Connect wallet</button>
+  </div>
+  <div class="wrap"><p id="walletStatus" class="wallet-status" hidden></p></div>
+</header>
+
+<main id="top" class="wrap">
+  <section class="hero">
+    <p class="eyebrow">Cardano DevX hackathon · alwaystrue × IOG · preprod</p>
+    <h1>Vesting that reacts to evidence,<br />not just the calendar.</h1>
+    <p class="lede">
+      TailVest locks launch allocations in the ContractsLibrary linear vesting
+      contract with a <strong>score gate</strong> as beneficiary. A TailScout
+      agent scores the token 0–100 from public on-chain data and anchors the
+      score on-chain as an attestation. Tranches unlock only while a fresh
+      attestation clears the threshold chosen at lock time — healthy tokens
+      unlock on schedule, deteriorating tokens pause.
+    </p>
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="#gate">Try the gate simulator</a>
+      <a class="btn btn-ghost" id="repoLink" href="#" target="_blank" rel="noopener">GitHub repository</a>
+    </div>
+    <div class="livebar" id="livebar">
+      <span class="live-dot" id="liveDot"></span>
+      <span id="liveText">Checking preprod chain state via Koios…</span>
+    </div>
+  </section>
+
+  <section class="flow" aria-label="How TailVest works">
+    <div class="flow-step"><h3>1 · Score</h3><p>Koios data → TailScout engine → 0–100 score + evidence brief (SHA-256).</p></div>
+    <div class="flow-arrow">→</div>
+    <div class="flow-step"><h3>2 · Attest</h3><p>The agent mints an attestation token carrying score, brief hash and expiry.</p></div>
+    <div class="flow-arrow">→</div>
+    <div class="flow-step"><h3>3 · Lock</h3><p>Allocations lock in linear vesting; the beneficiary is the score-gate script credential.</p></div>
+    <div class="flow-arrow">→</div>
+    <div class="flow-step"><h3>4 · Claim</h3><p>The gate's withdraw-0 checks a fresh attestation ≥ threshold. Pass → tranche releases. Fail → claim is rejected.</p></div>
+  </section>
+
+  <section id="launches">
+    <h2>Launches on preprod</h2>
+    <p class="section-lede">Two live vesting instances for the demo token <strong>TAIL</strong>, scored <strong>15/100 (AVOID)</strong> — a brand-new, single-holder token. The same attestation blocks one gate and clears the other.</p>
+    <div id="launchCards" class="cards"></div>
+  </section>
+
+  <section id="brief">
+    <h2>Token brief — TAIL</h2>
+    <p class="section-lede">The exact brief anchored on-chain. Recompute the score from the metrics to verify it; the brief's SHA-256 is in the attestation datum.</p>
+    <div class="brief-grid">
+      <div class="panel score-panel">
+        <div class="score-ring" id="scoreRing"><span id="scoreValue">15</span><small>/100</small></div>
+        <p class="verdict" id="verdictText">AVOID</p>
+        <p class="muted" id="scoredAt"></p>
+        <dl class="kv">
+          <dt>Methodology</dt><dd>tailscout-score-v1</dd>
+          <dt>Brief SHA-256</dt><dd class="mono break" id="briefHash"></dd>
+          <dt>Attestation</dt><dd><a id="attestationLink" href="#" target="_blank" rel="noopener">mint transaction ↗</a></dd>
+        </dl>
+      </div>
+      <div class="panel">
+        <h3>Subscores</h3>
+        <div id="subscores"></div>
+        <h3 class="mt">Metrics</h3>
+        <table class="metrics" id="metricsTable"></table>
+        <p class="muted small">Verdict bands: ≥70 PAPER_BUY · 45–69 WATCH · &lt;45 AVOID.</p>
+      </div>
+    </div>
+
+    <div class="panel mt">
+      <h3>Score any preprod token</h3>
+      <p class="muted">Runs the tailscout-score-v1 weights in your browser against live Koios data (holder breadth, concentration, activity trend, age, metadata). The canonical score comes from the CLI (<code>just scout-scan</code>); this is the same methodology over public endpoints.</p>
+      <form id="scoreForm" class="form-row">
+        <label>Policy ID <input id="scorePolicy" class="mono" placeholder="56-hex policy id" required /></label>
+        <label>Asset name (hex) <input id="scoreName" class="mono" placeholder="e.g. 5441494c" required /></label>
+        <button class="btn btn-primary" type="submit">Score token</button>
+      </form>
+      <div id="scoreResult" class="score-result" hidden></div>
+    </div>
+  </section>
+
+  <section id="gate">
+    <h2>Gate simulator</h2>
+    <p class="section-lede">The score gate (<code>score_gate.ak</code>) authorizes a vesting claim only when every check passes. Move the score and watch both deployed gates react — this mirrors the on-chain reject matrix proven in the Aiken tests and the devnet e2e.</p>
+    <div class="panel">
+      <div class="form-row">
+        <label class="grow">Attestation score <span id="simScoreLabel" class="mono">15</span>
+          <input id="simScore" type="range" min="0" max="100" value="15" />
+        </label>
+        <label>Threshold
+          <select id="simThreshold">
+            <option value="60" selected>60 (strict gate)</option>
+            <option value="10">10 (lenient gate)</option>
+            <option value="45">45 (custom)</option>
+            <option value="70">70 (custom)</option>
+          </select>
+        </label>
+        <label>Attestation
+          <select id="simFresh">
+            <option value="fresh" selected>Fresh</option>
+            <option value="expired">Expired</option>
+            <option value="missing">Missing</option>
+            <option value="wrong">Wrong token</option>
+          </select>
+        </label>
+      </div>
+      <div id="simResult" class="sim-result"></div>
+      <ul id="simChecks" class="checks"></ul>
+    </div>
+  </section>
+
+  <section id="create">
+    <h2>Create a vesting</h2>
+    <p class="section-lede">Fill in the launch parameters and TailVest generates the exact CLI sequence — register the gate for your token, lock the allocation, attest the score, claim through the gate. Transactions are built by the MeshJS off-chain component (<code>off-chain/</code>); connect a preprod wallet above to confirm your wallet is on the right network first.</p>
+    <div class="panel">
+      <form id="createForm" class="form-grid">
+        <label>Token policy ID <input id="cPolicy" class="mono" required /></label>
+        <label>Asset name (hex) <input id="cName" class="mono" required /></label>
+        <label>Amount to lock <input id="cAmount" type="number" min="1" value="1000000" required /></label>
+        <label>Vesting duration (seconds) <input id="cDuration" type="number" min="60" value="600" required /></label>
+        <label>Gate threshold (0–100) <input id="cThreshold" type="number" min="0" max="100" value="60" required /></label>
+        <button class="btn btn-primary" type="submit">Generate commands</button>
+      </form>
+      <div id="createOut" hidden>
+        <pre class="code" id="createCmds"></pre>
+        <button class="btn btn-ghost" id="copyCmds" type="button">Copy commands</button>
+        <p class="muted small">Run from the repo root after <code>just build</code> and filling <code>off-chain/.env.local</code> (see <code>off-chain/.env.example</code>). The locker can always recover the remainder after the recovery time; approvals are revoked after each transaction.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="evidence">
+    <h2>On-chain evidence</h2>
+    <p class="section-lede">Everything below is on Cardano preprod and verifiable on CardanoScan.</p>
+    <div class="panel">
+      <h3>Contracts</h3>
+      <table class="metrics" id="contractsTable"></table>
+      <h3 class="mt">Evidence transactions</h3>
+      <ul class="txlist" id="evidenceList"></ul>
+    </div>
+    <div class="panel mt">
+      <h3>Run it yourself</h3>
+      <pre class="code">just build        # Aiken validators → blueprint, then off-chain (tsc)
+just test         # Aiken checks + off-chain unit tests + Yaci devnet e2e
+just frontend     # this page, locally</pre>
+      <p class="muted small">Scoring methodology, security notes and the mainnet path are in the <a id="repoLink2" href="#" target="_blank" rel="noopener">repository README</a>. The ContractsLibrary vesting validator is used as-is (Use layer); TailVest adds the attestation policy and score gate around it (Compose layer).</p>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap footer">
+  <p>TailVest — built for the Cardano DevX hackathon (alwaystrue × IOG). Preprod demo; not financial advice. Scores are evidence briefs, not recommendations.</p>
+</footer>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

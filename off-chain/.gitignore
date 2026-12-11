@@ -1,6 +1,0 @@
-dist/
-src/blueprint.generated.ts
-.env.local
-briefs/
-tailvest-state.json
-settings.json
