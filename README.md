@@ -38,12 +38,18 @@ beneficiary claim ──▶ gate withdraw-0 checks: beneficiary signature +
 - **Devnet** (`devnet/`, Yaci DevKit): ephemeral chain for the end-to-end
   test — mint a demo token, register the gate, lock, prove claims fail
   without/below-threshold attestations, partial-claim, cancel, full-claim.
+- **Frontend** (`frontend/`): static dApp page — live preprod launches and
+  vesting state via Koios, the anchored token brief, an interactive gate
+  simulator mirroring `score_gate`'s reject matrix, a browser scorer for any
+  preprod token, a create-vesting command generator, and CIP-30 wallet
+  connect. Hosted demo: https://mikeykun477.github.io/tailscout-cardano/
 
 ## Quick start
 
 ```bash
-just build    # on-chain (Aiken → blueprint/plutus.json), then off-chain (tsc)
-just test     # Aiken checks + off-chain unit tests + Yaci devnet e2e
+just build    # on-chain (Aiken → blueprint/plutus.json), off-chain (tsc), frontend
+just test     # Aiken checks + off-chain unit tests + Yaci devnet e2e + frontend checks
+just frontend # serve the TailVest dApp page at http://localhost:5173
 just clean    # remove build artifacts
 ```
 
