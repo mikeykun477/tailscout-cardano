@@ -15,6 +15,9 @@ Built for the Cardano DevX hackathon (alwaystrue × IOG) on a
 (Aiken + MeshJS + Yaci DevKit + ContractsLibrary). Full protocol
 specification: [`spec/tailvest.md`](spec/tailvest.md).
 
+**Team:** TailVest (solo) — Mikey (mikeykun477@gmail.com). Pitch:
+[`docs/TailVest-Pitch.pdf`](docs/TailVest-Pitch.pdf).
+
 ## How it works
 
 ```
@@ -121,3 +124,13 @@ publicly verifiable against its brief hash. Attestations expire (24 h by
 default), so a stale score never unlocks vesting. ContractsLibrary is
 pre-release and unaudited; versions are pinned (Aiken package and
 `@contracts-library/meshjs` 0.2.0 move together).
+
+## Mainnet path
+
+Run the attestation agent as a production service with scheduled
+re-scoring (attestations already expire, so freshness is enforced
+on-chain), add DEX pool depth from Minswap/Sundae APIs to the liquidity
+signal, and let launch communities govern their own thresholds. The
+validators are network-agnostic: the same blueprint deploys to mainnet
+with a mainnet agent key and a Blockfrost/Koios mainnet provider in
+`.env`.
